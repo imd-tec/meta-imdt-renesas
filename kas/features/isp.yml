@@ -1,0 +1,15 @@
+header:
+  version: 15
+
+# meta-rz-isp is part of the Renesas RZ/V2H ISP Support Package, which is not
+# publicly hosted. Copy its meta-rz-isp directory to <kas-base-dir>/sources/meta-rz-isp.
+repos:
+  meta-rz-isp:
+    path: sources/meta-rz-isp
+
+  meta-imdt-renesas-isp:
+    url: git@github.com:imd-tec/meta-imdt-renesas-isp
+    branch: scarthgap
+    path: sources/meta-imdt-renesas-isp
+
+target: imdt-image-isp
