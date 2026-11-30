@@ -1,10 +1,14 @@
 header:
   version: 15
 
-# meta-rz-isp is part of the Renesas RZ/V2H ISP Support Package, which is not
-# publicly hosted. Copy its meta-rz-isp directory to <kas-base-dir>/sources/meta-rz-isp.
 repos:
+# Renesas's proprietary ISP layer (meta-rz-isp from the RZ/V2H ISP Support
+# Package V1.40-R01), kept in a private imd-tec repo. Building it needs read
+# access to that repo over ssh; isp-local.yml uses a local copy instead.
   meta-rz-isp:
+    url: git@github.com:imd-tec/meta-rz-isp.git
+    branch: master
+    commit: 43f15634c8a535b8ea662c2e0a6266f305f5dfc0
     path: sources/meta-rz-isp
 
   meta-imdt-renesas-isp:

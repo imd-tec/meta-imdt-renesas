@@ -1,0 +1,8 @@
+header:
+  version: 15
+
+# Append after isp.yml to build with a local copy of meta-rz-isp in
+# sources/meta-rz-isp instead of fetching it from the private repo.
+repos:
+  meta-rz-isp:
+    url: null
