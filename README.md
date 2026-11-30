@@ -58,7 +58,7 @@ The images are built on top of the Renesas `rz-vlp` distribution from [meta-rene
 | GPU | Arm Mali-G31 | — | panfrost | ✅ | ✅ |
 | HDMI Display | ST B-LCDAD-HDMI1 DSI-to-HDMI adapter | DSI | — | ✅ Requires DTBO overlay | ✅ Requires DTBO overlay |
 | Humidity & Temperature Sensor | Sensirion SHT4x | I2C | sht4x (hwmon) | ✅ | ✅ |
-| ISP (Mali-C55) | Arm Mali-C55 | CSI2 / CSI3 | — | 🚧 Not yet ported to Scarthgap | ❌ |
+| ISP (Mali-C55) | Arm Mali-C55 | CSI0 (AP1302 in raw bypass) | — | ✅ Requires `meta-rz-isp` | ✅ Requires `meta-rz-isp` |
 | LTE Cat 4 modem (M.2 Key-B) | Quectel EM05 | USB3 | qmi_wwan / option | ✅ | ✅ |
 | Magnetometer | MEMSIC MMC5633 | I2C | mmc5633 (IIO) | ✅ | ✅ |
 | microSD Card | — | SDHI | renesas_sdhi | ✅ | ✅ |
@@ -171,6 +171,10 @@ The base image with the DRP-AI and codec [optional features](#optional-features)
 3. **DRP-AI tests** — checks the DRP-AI driver, its memory region and the AI libraries, then runs an image classification model on the DRP-AI and checks the result and the inference time
 4. **Codec tests** — checks the codec and DRP drivers and the codec firmware, then encodes and decodes 1080p H.264 and H.265 video and checks the frame rate
 
+The [ISP image](#adding-the-renesas-isp-layer) is then deployed the same way and runs:
+
+5. **ISP tests** — checks the Mali-C55 driver, pipeline and firmware, then passes AP1302 colour bars from CSI0 and a colour-bar frame injected from memory through the ISP
+
 See the [lava](lava) directory for the full list of test cases. The V2N jobs are the `-v2n.yaml` files.
 
 ## References
@@ -266,6 +270,7 @@ kas-container build meta-imdt-renesas/kas/imdt-v2h-base.yml:meta-imdt-renesas/ka
 | DRP-AI | `kas/features/v2h-drpai.yml` / `kas/features/v2n-drpai.yml` | V2H / V2N |
 | OpenCVA | `kas/features/v2h-opencva.yml` / `kas/features/v2n-opencva.yml` | V2H / V2N |
 | H.264 / H.265 codecs | `kas/features/codecs.yml` | V2H / V2N — requires the [proprietary codecs layer](#adding-the-proprietary-renesas-codecs) |
+| Mali-C55 ISP | `kas/features/isp.yml` | V2H / V2N — builds `imdt-image-isp`, requires the [Renesas ISP layer](#adding-the-renesas-isp-layer) |
 | Docker | `kas/features/docker.yml` | V2H / V2N |
 
 Some features target the same hardware resources and cannot be enabled together:
@@ -301,6 +306,23 @@ cp -r <path-to-extracted-sdk>/meta-rz-features/meta-rz-codecs sources/meta-rz-fe
 
 ```bash
 kas-container build meta-imdt-renesas/kas/imdt-v2h-base.yml:meta-imdt-renesas/kas/features/codecs.yml:meta-imdt-renesas/kas/features/codecs-local.yml
+```
+
+### Adding the Renesas ISP layer
+
+The ISP layer (`meta-rz-isp`, from the RZ/V2H ISP Support Package V1.40-R01) is
+not public. [`kas/features/isp.yml`](kas/features/isp.yml) fetches it from
+IMDT's private `imd-tec/meta-rz-isp` repository, which needs read access over SSH:
+
+```bash
+kas-container --ssh-dir ~/.ssh build meta-imdt-renesas/kas/imdt-v2h-base.yml:meta-imdt-renesas/kas/features/isp.yml
+```
+
+Without access to that repository, copy `meta-rz-isp` from the ISP Support
+Package to `sources/meta-rz-isp` and append `kas/features/isp-local.yml`:
+
+```bash
+kas-container build meta-imdt-renesas/kas/imdt-v2h-base.yml:meta-imdt-renesas/kas/features/isp.yml:meta-imdt-renesas/kas/features/isp-local.yml
 ```
 
 ### Building an SDK
@@ -649,6 +671,22 @@ gst-launch-1.0 -e v4l2src io-mode=4 device=/dev/video0 num-buffers=1 ! \
 ```
 
 See the [GStreamer guide](#references) for more pipelines.
+
+#### Streaming through the Mali-C55 ISP
+
+On `imdt-image-isp`, the AP1302 on CSI0 can pass the AR1335's raw output to the
+Mali-C55. Add the ISP overlay, then set up the pipeline and start the ISP firmware:
+
+```bash
+fw_setenv overlay_list 'imdt-v2-sbc-dsi-panel.dtbo imdt-v2-sbc-ap1302-csi0-isp.dtbo'
+sync
+reboot
+# after the reboot
+/opt/imdt/isp/ap1302-isp.sh
+systemctl restart mali-isp-single
+```
+
+The ISP output is `/dev/video0fr`.
 
 ### Hardware Video Encode
 
