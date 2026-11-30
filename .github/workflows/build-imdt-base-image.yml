@@ -159,6 +159,74 @@ jobs:
       pr-number: ${{ github.event.pull_request.number || 0 }}
     secrets: inherit
 
+  # ISP image (kas/features/isp.yml), staged in isp/ on the worker. Not uploaded
+  # as a workflow artifact: it carries Renesas's proprietary ISP binaries.
+  build-isp:
+    # Never on tags: kas-build publishes tag builds as release assets.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    uses: imd-tec/kas-gh-ci/.github/workflows/kas-build.yml@master
+    with:
+      kas-config: 'kas/imdt-v2h-base.yml:kas/features/isp.yml'
+      machine: 'imdt-v2h-sbc'
+      artifact-name: 'imdt-image-isp'
+      upload-artifacts: false
+      rsync-enabled: true
+      rsync-host: ${{ vars.LAVA_WORKER_HOST }}
+      rsync-user: ${{ vars.LAVA_WORKER_USER }}
+      rsync-dest: ${{ vars.LAVA_IMAGES_DIR }}/isp/
+      rsync-pattern: '*.rootfs.ext4'
+    secrets:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # After the features tests, which hold the same board and WireGuard slot.
+  lava-tests-isp:
+    needs: [setup, build-isp, lava-tests-features]
+    if: ${{ !cancelled() && needs.build-isp.result == 'success' }}
+    uses: ./.github/workflows/lava-tests.yml
+    with:
+      image-name: 'imdt-image-isp'
+      machine: 'imdt-v2h-sbc'
+      images-subdir: isp
+      label: isp
+      test-files: lava/isp-tests.yaml
+      wg-slot: ${{ needs.setup.outputs.wg-slot }}
+      is-pr: ${{ github.event_name == 'pull_request' }}
+      pr-number: ${{ github.event.pull_request.number || 0 }}
+    secrets: inherit
+
+  build-isp-v2n:
+    # Never on tags: kas-build publishes tag builds as release assets.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    uses: imd-tec/kas-gh-ci/.github/workflows/kas-build.yml@master
+    with:
+      kas-config: 'kas/imdt-v2n-base.yml:kas/features/isp.yml'
+      machine: 'imdt-v2n-sbc'
+      artifact-name: 'imdt-image-isp'
+      upload-artifacts: false
+      rsync-enabled: true
+      rsync-host: ${{ vars.LAVA_WORKER_HOST_V2N }}
+      rsync-user: ${{ vars.LAVA_WORKER_USER }}
+      rsync-dest: ${{ vars.LAVA_IMAGES_DIR }}/isp/
+      rsync-pattern: '*.rootfs.ext4'
+    secrets:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  lava-tests-isp-v2n:
+    needs: [setup, build-isp-v2n, lava-tests-features-v2n]
+    if: ${{ !cancelled() && needs.build-isp-v2n.result == 'success' }}
+    uses: ./.github/workflows/lava-tests.yml
+    with:
+      image-name: 'imdt-image-isp'
+      machine: 'imdt-v2n-sbc'
+      fastboot-deploy-file: lava/fastboot-deploy-v2n.yaml
+      images-subdir: isp
+      label: isp
+      test-files: lava/isp-tests-v2n.yaml
+      wg-slot: ${{ needs.setup.outputs.wg-slot-v2n }}
+      is-pr: ${{ github.event_name == 'pull_request' }}
+      pr-number: ${{ github.event.pull_request.number || 0 }}
+    secrets: inherit
+
   # Release-only multimedia image: Weston plus DRP-AI. Waits for
   # the base builds so the release already exists when it uploads.
   build-multimedia:
