@@ -1,0 +1,302 @@
+# Mali-C55 ISP tests over ssh, for an image built with kas/features/isp.yml.
+# Run after hardware-tests.yaml against the same deployed image; fastboot-deploy.yaml
+# applies the ISP overlay. The ISP is fed by the AP1302 on CSI0 in raw (SGRBG8)
+# bypass, so the AP1302's own ISP is not involved.
+# Colour accuracy is not tested: the ISP output only has to show vertical stripes.
+device_type: ssh
+job_name: ISP tests on imdt-v2h-sbc
+tags:
+- v2h-sbc
+
+timeouts:
+  job:
+    minutes: 15
+  action:
+    minutes: 10
+  connection:
+    minutes: 5
+priority: medium
+visibility: public
+
+metadata:
+  machine: imdt-v2h-sbc
+
+actions:
+- deploy:
+    to: ssh
+    os: oe
+    timeout:
+      minutes: 5
+
+- boot:
+    method: ssh
+    prompts:
+    - 'root@'
+    timeout:
+      minutes: 5
+
+- test:
+    timeout:
+      minutes: 10
+    definitions:
+
+    - from: inline
+      name: isp
+      path: inline/isp.yaml
+      repository:
+        metadata:
+          format: Lava-Test Test Definition 1.0
+          name: isp
+          description: Mali-C55 ISP driver, camera pipeline and ISP firmware
+        run:
+          steps:
+          # c NAME CMD - record a test case from CMD's exit status; CMD may use the functions below
+          - 'c() { n="$1"; shift; if eval "$*"; then lava-test-case "$n" --result pass; else lava-test-case "$n" --result fail; fi; }'
+          # The AP1302 on CSI0 (1-003c) and its media device
+          - 'AP=$(for s in /sys/class/video4linux/v4l-subdev*; do grep -q "^ap1302.1-003c" $s/name && echo /dev/${s##*/}; done; true)'
+          - 'for m in /dev/media*; do media-ctl -d $m -p | grep -q "csi20 (" && MD=$m; done'
+          - 'c isp-video-node "test -c /dev/video0fr"'
+          - 'c ap1302-csi0-bound "test -n \"$AP\" && test -n \"$MD\""'
+          - 'c inject-rawdata-debugfs "test -d /sys/kernel/debug/rzv2h-ivc/inject_rawdata"'
+          - 'systemctl stop mali-isp-single'
+          - 'c isp-pipeline "/opt/imdt/isp/ap1302-isp.sh 0"'
+          - 'c isp-firmware "systemctl start mali-isp-single && sleep 3 && systemctl is-active -q mali-isp-single"'
+
+    - from: inline
+      name: isp-sensor
+      path: inline/isp-sensor.yaml
+      repository:
+        metadata:
+          format: Lava-Test Test Definition 1.0
+          name: isp-sensor
+          description: AP1302 colour-bar test pattern through the ISP
+        run:
+          steps:
+          # c NAME CMD - record a test case from CMD's exit status; CMD may use the functions below
+          - 'c() { n="$1"; shift; if eval "$*"; then lava-test-case "$n" --result pass; else lava-test-case "$n" --result fail; fi; }'
+          # The AP1302 on CSI0 (1-003c) and its media device
+          - 'AP=$(for s in /sys/class/video4linux/v4l-subdev*; do grep -q "^ap1302.1-003c" $s/name && echo /dev/${s##*/}; done; true)'
+          - 'for m in /dev/media*; do media-ctl -d $m -p | grep -q "csi20 (" && MD=$m; done'
+          # cap NAME - save 60 ISP output frames (YUYV) to /tmp/isp-NAME/video0fr.bin
+          - 'cap() { rm -rf /tmp/isp-$1; mkdir -p /tmp/isp-$1; (cd /root && timeout 90 ./sample-app /dev/video0fr -w 1920 -h 1080 -f YUY2 -o /tmp/isp-$1/ -n 60 --batch >/tmp/isp-$1.log 2>&1); }'
+          # stripes NAME - the last frame shows vertical stripes; nostripes NAME - a full frame without them
+          - 'stripes() { python3 /tmp/isp-bars.py check 1920 1080 /tmp/isp-$1/video0fr.bin; }'
+          - 'nostripes() { stripes $1; [ $? -eq 1 ]; }'
+          - |
+            cat > /tmp/isp-bars.py <<'EOF'
+            #!/usr/bin/env python3
+            """Colour-bar frames for the ISP tests.
+
+            gen FMT W H BPL SIZE OUT  write 8 GRBG colour bars as raw10 (CRU packing, 6 px
+                                      per little-endian u64) or raw8, lines BPL bytes apart
+            check W H FRAME           exit 0 if the last YUYV frame in FRAME shows vertical stripes,
+                                      1 if it does not, 2 if there is no full frame
+            """
+            import sys
+            import numpy as np
+
+            # White, yellow, cyan, green, magenta, red, blue, black as (R, G, B) on/off.
+            BARS = [(1, 1, 1), (1, 1, 0), (0, 1, 1), (0, 1, 0), (1, 0, 1), (1, 0, 0), (0, 0, 1), (0, 0, 0)]
+
+
+            def gen(fmt, w, h, bpl, size, out):
+                hi, lo = (1023, 42) if fmt == "raw10" else (255, 10)
+                rgb = np.repeat(np.array(BARS), w // len(BARS), axis=0) * (hi - lo) + lo
+                # GRBG: even rows G R, odd rows B G.
+                even = np.where(np.arange(w) % 2 == 0, rgb[:, 1], rgb[:, 0])
+                odd = np.where(np.arange(w) % 2 == 0, rgb[:, 2], rgb[:, 1])
+                lines = []
+                for row in (even, odd):
+                    if fmt == "raw10":
+                        px = row.astype(np.uint64).reshape(-1, 6)
+                        words = sum(px[:, i] << np.uint64(10 * i) for i in range(6))
+                        line = words.astype("<u8").tobytes()
+                    else:
+                        line = row.astype(np.uint8).tobytes()
+                    lines.append(line.ljust(bpl, b"\0"))
+                frame = (lines[0] + lines[1]) * (h // 2)
+                with open(out, "wb") as f:
+                    f.write(frame.ljust(size, b"\0"))
+
+
+            def check(w, h, path):
+                try:
+                    d = np.fromfile(path, np.uint8)
+                except OSError as e:
+                    print(f"no capture: {e}")
+                    return 2
+                n = w * h * 2
+                if d.size < n:
+                    print(f"short capture: {d.size} bytes")
+                    return 2
+                f = d[-n:].reshape(h, w // 2, 4).astype(float)
+                yuv = np.stack([f[:, :, [0, 2]].reshape(h, w), f[:, :, 1].repeat(2, axis=1), f[:, :, 3].repeat(2, axis=1)], -1)
+                yuv = yuv[h // 10:h - h // 10]
+                # Colour accuracy is not checked, only that the frame is vertical stripes:
+                # flat columns forming at least 4 distinct bands, from bright to dark.
+                col = yuv.mean(axis=0)
+                flat = float(np.median(yuv[:, :, 0].std(axis=0)))
+                edge = np.abs(col[4:] - col[:-4]).sum(axis=1) > 30
+                bands, start = [], 0
+                for x in range(1, w + 1):
+                    if x == w or edge[min(x, w - 5)] != edge[min(start, w - 5)]:
+                        if not edge[min(start, w - 5)] and x - start >= 40:
+                            bands.append((start, x, col[start + 2:x - 2].mean(axis=0)))
+                        start = x
+                print("band  x0    x1     Y    U    V")
+                for x0, x1, m in bands:
+                    print(f"      {x0:4d}  {x1:4d}  {m[0]:4.0f} {m[1]:4.0f} {m[2]:4.0f}")
+                ys = [m[0] for _, _, m in bands]
+                distinct = sum(1 for a, b in zip(bands, bands[1:]) if np.abs(a[2] - b[2]).sum() > 15) + 1 if bands else 0
+                print(f"column flatness (median Y std) {flat:.1f}, distinct bands {distinct}")
+                errors = []
+                if flat > 6:
+                    errors.append(f"columns not flat (median Y std {flat:.1f})")
+                if distinct < 4:
+                    errors.append(f"only {distinct} distinct bands")
+                if not ys or max(ys) - min(ys) < 100:
+                    errors.append("bright-dark Y difference under 100")
+                for e in errors:
+                    print("FAIL:", e)
+                return 1 if errors else 0
+
+
+            if __name__ == "__main__":
+                a = sys.argv[1:]
+                if a[0] == "gen":
+                    gen(a[1], *map(int, a[2:6]), a[6])
+                elif a[0] == "check":
+                    sys.exit(check(int(a[1]), int(a[2]), a[3]))
+            EOF
+          - 'v4l2-ctl -d $AP -c test_pattern=3'
+          - 'cap bars'
+          - 'c sensor-stripes "stripes bars"'
+          # The camera image must not pass as stripes, or the check above proves nothing.
+          - 'v4l2-ctl -d $AP -c test_pattern=0'
+          - 'cap camera'
+          - 'c sensor-camera-no-stripes "nostripes camera"'
+          - 'rm -rf /tmp/isp-bars /tmp/isp-camera'
+
+    - from: inline
+      name: isp-memory
+      path: inline/isp-memory.yaml
+      repository:
+        metadata:
+          format: Lava-Test Test Definition 1.0
+          name: isp-memory
+          description: Colour bars from memory through the ISP (rzv2h-ivc inject_rawdata)
+        run:
+          steps:
+          # c NAME CMD - record a test case from CMD's exit status; CMD may use the functions below
+          - 'c() { n="$1"; shift; if eval "$*"; then lava-test-case "$n" --result pass; else lava-test-case "$n" --result fail; fi; }'
+          # The AP1302 on CSI0 (1-003c) and its media device
+          - 'AP=$(for s in /sys/class/video4linux/v4l-subdev*; do grep -q "^ap1302.1-003c" $s/name && echo /dev/${s##*/}; done; true)'
+          - 'for m in /dev/media*; do media-ctl -d $m -p | grep -q "csi20 (" && MD=$m; done'
+          # cap NAME - save 60 ISP output frames (YUYV) to /tmp/isp-NAME/video0fr.bin
+          - 'cap() { rm -rf /tmp/isp-$1; mkdir -p /tmp/isp-$1; (cd /root && timeout 90 ./sample-app /dev/video0fr -w 1920 -h 1080 -f YUY2 -o /tmp/isp-$1/ -n 60 --batch >/tmp/isp-$1.log 2>&1); }'
+          # stripes NAME - the last frame shows vertical stripes; nostripes NAME - a full frame without them
+          - 'stripes() { python3 /tmp/isp-bars.py check 1920 1080 /tmp/isp-$1/video0fr.bin; }'
+          - 'nostripes() { stripes $1; [ $? -eq 1 ]; }'
+          - |
+            cat > /tmp/isp-bars.py <<'EOF'
+            #!/usr/bin/env python3
+            """Colour-bar frames for the ISP tests.
+
+            gen FMT W H BPL SIZE OUT  write 8 GRBG colour bars as raw10 (CRU packing, 6 px
+                                      per little-endian u64) or raw8, lines BPL bytes apart
+            check W H FRAME           exit 0 if the last YUYV frame in FRAME shows vertical stripes,
+                                      1 if it does not, 2 if there is no full frame
+            """
+            import sys
+            import numpy as np
+
+            # White, yellow, cyan, green, magenta, red, blue, black as (R, G, B) on/off.
+            BARS = [(1, 1, 1), (1, 1, 0), (0, 1, 1), (0, 1, 0), (1, 0, 1), (1, 0, 0), (0, 0, 1), (0, 0, 0)]
+
+
+            def gen(fmt, w, h, bpl, size, out):
+                hi, lo = (1023, 42) if fmt == "raw10" else (255, 10)
+                rgb = np.repeat(np.array(BARS), w // len(BARS), axis=0) * (hi - lo) + lo
+                # GRBG: even rows G R, odd rows B G.
+                even = np.where(np.arange(w) % 2 == 0, rgb[:, 1], rgb[:, 0])
+                odd = np.where(np.arange(w) % 2 == 0, rgb[:, 2], rgb[:, 1])
+                lines = []
+                for row in (even, odd):
+                    if fmt == "raw10":
+                        px = row.astype(np.uint64).reshape(-1, 6)
+                        words = sum(px[:, i] << np.uint64(10 * i) for i in range(6))
+                        line = words.astype("<u8").tobytes()
+                    else:
+                        line = row.astype(np.uint8).tobytes()
+                    lines.append(line.ljust(bpl, b"\0"))
+                frame = (lines[0] + lines[1]) * (h // 2)
+                with open(out, "wb") as f:
+                    f.write(frame.ljust(size, b"\0"))
+
+
+            def check(w, h, path):
+                try:
+                    d = np.fromfile(path, np.uint8)
+                except OSError as e:
+                    print(f"no capture: {e}")
+                    return 2
+                n = w * h * 2
+                if d.size < n:
+                    print(f"short capture: {d.size} bytes")
+                    return 2
+                f = d[-n:].reshape(h, w // 2, 4).astype(float)
+                yuv = np.stack([f[:, :, [0, 2]].reshape(h, w), f[:, :, 1].repeat(2, axis=1), f[:, :, 3].repeat(2, axis=1)], -1)
+                yuv = yuv[h // 10:h - h // 10]
+                # Colour accuracy is not checked, only that the frame is vertical stripes:
+                # flat columns forming at least 4 distinct bands, from bright to dark.
+                col = yuv.mean(axis=0)
+                flat = float(np.median(yuv[:, :, 0].std(axis=0)))
+                edge = np.abs(col[4:] - col[:-4]).sum(axis=1) > 30
+                bands, start = [], 0
+                for x in range(1, w + 1):
+                    if x == w or edge[min(x, w - 5)] != edge[min(start, w - 5)]:
+                        if not edge[min(start, w - 5)] and x - start >= 40:
+                            bands.append((start, x, col[start + 2:x - 2].mean(axis=0)))
+                        start = x
+                print("band  x0    x1     Y    U    V")
+                for x0, x1, m in bands:
+                    print(f"      {x0:4d}  {x1:4d}  {m[0]:4.0f} {m[1]:4.0f} {m[2]:4.0f}")
+                ys = [m[0] for _, _, m in bands]
+                distinct = sum(1 for a, b in zip(bands, bands[1:]) if np.abs(a[2] - b[2]).sum() > 15) + 1 if bands else 0
+                print(f"column flatness (median Y std) {flat:.1f}, distinct bands {distinct}")
+                errors = []
+                if flat > 6:
+                    errors.append(f"columns not flat (median Y std {flat:.1f})")
+                if distinct < 4:
+                    errors.append(f"only {distinct} distinct bands")
+                if not ys or max(ys) - min(ys) < 100:
+                    errors.append("bright-dark Y difference under 100")
+                for e in errors:
+                    print("FAIL:", e)
+                return 1 if errors else 0
+
+
+            if __name__ == "__main__":
+                a = sys.argv[1:]
+                if a[0] == "gen":
+                    gen(a[1], *map(int, a[2:6]), a[6])
+                elif a[0] == "check":
+                    sys.exit(check(int(a[1]), int(a[2]), a[3]))
+            EOF
+          # inject_rawdata swaps each frame the camera delivers for the one in memory,
+          # so the camera keeps streaming and sets the frame rate.
+          - 'v4l2-ctl -d $AP -c test_pattern=0'
+          - 'cap before'
+          - 'c memory-camera-no-stripes "nostripes before"'
+          - 'CRU=$(media-ctl -d $MD -e "CRU output"); BPL=$(v4l2-ctl -d $CRU --get-fmt-video | awk "/Bytes per Line/ {print \$NF}"); SIZE=$(v4l2-ctl -d $CRU --get-fmt-video | awk "/Size Image/ {print \$NF}"); echo "bytesperline=$BPL sizeimage=$SIZE"'
+          - 'c memory-frame-generated "python3 /tmp/isp-bars.py gen raw8 1920 1080 $BPL $SIZE /tmp/isp-bars.raw"'
+          - 'I=/sys/kernel/debug/rzv2h-ivc/inject_rawdata'
+          # The frame has to arrive in a single write.
+          - 'c memory-frame-injected "echo 1 > $I/count && echo $SIZE > $I/size && dd if=/tmp/isp-bars.raw of=$I/data bs=$SIZE count=1"'
+          - 'cap injected'
+          - 'c memory-stripes "stripes injected"'
+          - 'echo 0 > $I/count'
+          - 'cap after'
+          - 'c memory-off-camera-again "nostripes after"'
+          - 'rm -rf /tmp/isp-before /tmp/isp-injected /tmp/isp-after /tmp/isp-bars.raw'
+          - 'dmesg | grep -i -E "ivc|isp|cru" | tail -20'
